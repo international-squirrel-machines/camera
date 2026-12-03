@@ -2,7 +2,10 @@
 """Compare device outputs built from the original and standalone layouts."""
 
 import argparse
+from dataclasses import Field
 import hashlib
+from importlib.metadata import version
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -39,6 +42,33 @@ def verify_uf2(path):
             raise ValueError(f"invalid UF2 block sequence or payload at block {index}")
 
 
+def normalized_stl(data):
+    # OpenSCAD can emit the same oriented triangles in a different order.
+    # Preserve all coordinates, normals, winding and duplicate facets.
+    lines = data.decode("ascii").splitlines()
+    if not lines[0].startswith("solid ") or not lines[-1].startswith("endsolid "):
+        raise ValueError("expected an ASCII STL solid")
+    facets = lines[1:-1]
+    if not facets or len(facets) % 7:
+        raise ValueError("incomplete STL facets")
+
+    def vector(line, prefix):
+        tokens = line.strip().split()
+        if tokens[:-3] != prefix.split():
+            raise ValueError(f"invalid STL vector: {line}")
+        return tuple(float(value) or 0.0 for value in tokens[-3:])
+
+    triangles = []
+    for index in range(0, len(facets), 7):
+        normal, loop, a, b, c, endloop, endfacet = facets[index:index + 7]
+        if (loop.strip(), endloop.strip(), endfacet.strip()) != ("outer loop", "endloop", "endfacet"):
+            raise ValueError("invalid STL facet structure")
+        points = [vector(line, "vertex") for line in (a, b, c)]
+        ordered = min(tuple(points[i:] + points[:i]) for i in range(3))
+        triangles.append((vector(normal, "facet normal"), ordered))
+    return json.dumps(sorted(triangles), allow_nan=False, separators=(",", ":")).encode()
+
+
 def normalized_cad(path):
     # Retain reference identity, replacing nondeterministic KiCad object IDs
     # in first-use order. All non-ID content must match.
@@ -49,6 +79,42 @@ def normalized_cad(path):
         path.read_text(encoding="utf-8"),
         flags=re.IGNORECASE,
     ).encode()
+
+
+def normalized_board(path):
+    # KiCad can serialize independent top-level board objects in random order.
+    # Canonicalize only if the UUIDs are unique declarations with no references.
+    text = path.read_text(encoding="utf-8")
+    uuid = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    ids = re.findall(uuid, text)
+    clean = re.sub(rf'(?m)^[\t ]*\(uuid "{uuid}"\)\n', "", text)
+    if len(set(ids)) != len(ids) or re.search(uuid, clean):
+        raise ValueError("cannot normalize a board with shared object IDs")
+    header, *blocks = re.split(r"(?m)(?=^\t\([a-z_]+\b)", clean.rstrip().removesuffix(")"))
+    if header != "(kicad_pcb\n" or not blocks:
+        raise ValueError("unexpected KiCad board format")
+    return (header + "".join(sorted(blocks)) + ")\n").encode()
+
+
+def normalized_gerber(data):
+    from gerbonara import GerberFile, MM
+
+    gerber = GerberFile.from_string(data.decode("ascii"))
+    attributes = sorted(gerber.file_attrs.items())
+    runs = []
+    # Equal-polarity artwork composes by union. Preserve every polarity
+    # transition and the primitive order within each aperture flash.
+    for polarity, objects in groupby(gerber.objects, key=lambda obj: obj.polarity_dark):
+        signatures = []
+        for obj in objects:
+            attrs = getattr(obj, "attrs", None)
+            if isinstance(attrs, Field):  # Gerbonara's lines can expose the default field.
+                attrs = None
+            aperture_attrs = getattr(getattr(obj, "aperture", None), "attrs", ())
+            primitives = list(obj.to_primitives(MM))
+            signatures.append(repr((primitives, sorted((attrs or {}).items()), sorted(aperture_attrs or ()))))
+        runs.append((polarity, sorted(signatures)))
+    return json.dumps((attributes, gerber.comments, runs), separators=(",", ":")).encode()
 
 
 def fab_files(path):
@@ -75,6 +141,8 @@ def fab_files(path):
                 (rb"(; #@! TF\.CreationDate,)[^,\r\n]*", rb"\1NORMALIZED"),
             ):
                 data = re.sub(pattern, replacement, data)
+            if b"%TF.FileFunction," in data and data.rstrip().endswith(b"M02*"):
+                data = normalized_gerber(data)
             result[name] = data
         if not copper or not drill:
             raise ValueError(f"missing Gerber copper or Excellon drill output: {path}")
@@ -108,7 +176,8 @@ def build(source, workdir, evidence, device, shell_outputs, phase, original=Fals
             exported = evidence / relative
             exported.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(output, exported)
-            comparable[relative] = output.read_bytes()
+            data = output.read_bytes()
+            comparable[relative] = normalized_stl(data) if output.suffix == ".stl" else data
         return comparable
 
     if original:
@@ -150,7 +219,9 @@ def build(source, workdir, evidence, device, shell_outputs, phase, original=Fals
         shutil.copy2(output, exported)
         if relative == fab:
             comparable.update({f"{fab}:{name}": data for name, data in fab_files(output).items()})
-        elif relative in (schematic, pcb):
+        elif relative == pcb:
+            comparable[relative] = normalized_board(output)
+        elif relative == schematic:
             comparable[relative] = normalized_cad(output)
         else:
             comparable[relative] = output.read_bytes()
@@ -173,6 +244,8 @@ def main():
         for command in (["kicad-cli", "version"], ["openscad", "--version"], ["cmake", "--version"],
                         ["arm-none-eabi-gcc", "--version"], ["python3", "--version"]):
             subprocess.run(command, stdout=version_file, stderr=subprocess.STDOUT, check=True)
+        if args.phase == "cad":
+            version_file.write(f"Gerbonara {version('gerbonara')}\n")
     shell_outputs = sorted(
         f"shell/{path.name}"
         for path in (baseline / args.device / "shell").iterdir()

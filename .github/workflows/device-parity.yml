@@ -59,7 +59,11 @@ jobs:
         run: python3 scripts/verify_device_migration.py camera .baseline . migration-evidence/firmware-shell --phase firmware-shell
       - name: Compare generated CAD and fabrication outputs
         if: ${{ !cancelled() && steps.toolchains.outcome == 'success' }}
-        run: python3 scripts/verify_device_migration.py camera .baseline . migration-evidence/cad --phase cad
+        run: |
+          python3 -m venv .parity-venv
+          .parity-venv/bin/python -m pip install --require-hashes --only-binary=:all: --no-deps \
+            -r scripts/parity-requirements.txt
+          .parity-venv/bin/python scripts/verify_device_migration.py camera .baseline . migration-evidence/cad --phase cad
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
