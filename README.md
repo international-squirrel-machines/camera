@@ -6,7 +6,7 @@ Generate: `python3 scripts/build_camera.py` — **ERC 0 / DRC 0**.
 
 Image sensor is an off-board OV2640-class module on `J2`.
 
-This repository preserves device history from the [original hardware repository](https://github.com/squirelworks/international-squirrel-machines/tree/98f5c515602d6a5f3428cb543b7c2596f46ca887/camera). Shared KiCad symbols/footprints and device generators come from pinned checkouts of `ism-kicad-library` and `ism-hardware-build-tools`, exposed as `common/` and `scripts/` at the repo root.
+This repository preserves device history from the [original hardware repository](https://github.com/squirelworks/international-squirrel-machines/tree/1e7f6c93bb9fa88a6060b67d5cb8532861da5914/camera). Shared KiCad symbols/footprints and device generators come from pinned checkouts of `ism-kicad-library` and `ism-hardware-build-tools`, exposed as `common/` and `scripts/` at the repo root.
 
 ## Clean-checkout builds
 
