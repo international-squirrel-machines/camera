@@ -1,24 +1,60 @@
 # ISM Camera
 
-The [device guide](camera/README.md) covers PCB, enclosure, firmware, and inputs. This repository preserves device and generator history from the [original hardware repository](https://github.com/squirelworks/international-squirrel-machines/tree/98f5c515602d6a5f3428cb543b7c2596f46ca887/camera).
+USB camera controller + enclosure. Original International Squirrel Machines design.
+
+Generate: `python3 scripts/build_camera.py` — **ERC 0 / DRC 0**.
+
+Image sensor is an off-board OV2640-class module on `J2`.
+
+This repository preserves device history from the [original hardware repository](https://github.com/squirelworks/international-squirrel-machines/tree/98f5c515602d6a5f3428cb543b7c2596f46ca887/camera). Shared KiCad symbols/footprints and device generators come from pinned checkouts of `ism-kicad-library` and `ism-hardware-build-tools`, exposed as `common/` and `scripts/` at the repo root.
 
 ## Clean-checkout builds
 
-Use Linux with KiCad 8, its Python bindings and standard libraries, OpenSCAD, CMake, Ninja, the ARM bare-metal toolchain, and the Pico SDK at `a1438df` with its submodules. Set `PICO_SDK_PATH` to that SDK checkout.
+Use Linux with KiCad 8, its Python bindings and standard libraries, OpenSCAD, CMake, Ninja, the ARM bare-metal toolchain, and the Pico SDK at `a1438df` with its submodules. Set `PICO_SDK_PATH` to that SDK checkout. Pin and place the shared repos (or symlink their checkout roots) as `common/` and `scripts/`:
 
 ```sh
+# ism-kicad-library @ 75ca793 or newer main → common/
+# ism-hardware-build-tools @ 3b97d05 or newer main → scripts/
 python3 scripts/build_camera.py
-bash camera/shell/export.sh
-cmake -S camera/firmware -B build -G Ninja -DPICO_BOARD=pico
+bash shell/export.sh
+cmake -S firmware -B build -G Ninja -DPICO_BOARD=pico
 cmake --build build --target ism_camera
 ```
 
-The device generator lives in this repository. Shared `common/kicad` and `scripts/ism_hw` are checked in at the original hardware revision `98f5c515602d6a5f3428cb543b7c2596f46ca887`.
+## Fab ordering
 
-## Migration evidence
+1. `python3 scripts/build_camera.py`
+2. Upload `fab/ism-camera-gerbers.zip`
+3. SMT: CPL + `BOM.csv`
+4. `cd shell && ./export.sh`
 
-Device output parity CI rebuilds the pinned original and this checkout with the same installed tool versions. It requires fresh zero-error ERC and DRC reports. It compares schematic content with internal IDs normalized and PCB objects with independent UUID declarations and their serialization order normalized. It compares Gerber geometry, polarity and attributes with Gerbonara, and drill output with timestamps removed. It also verifies BOM, pick-and-place, oriented STL meshes, STEP files and the RP2040 UF2. The run publishes tool versions, artifacts, and comparable SHA-256 hashes. The original STEP files are placeholders. This comparison does not establish physical operation or manufacturing readiness.
+### Off-board BOM
 
-KiCad 8.0.9 puts pin coordinates on a separate line. The original generator stops at its first power pin with that input. For the CAD comparison, CI applies the same whitespace-only parser fix to the temporary original baseline checkout. The source repository is preserved.
+- OV2640 (or compatible) camera module
+- Lens / IR filter as required by module
+- M2 screws (4×); USB-C cable
 
-CI runs the CAD comparison in the official KiCad 8.0.9 image pinned by digest. The firmware and mechanical builds use the Ubuntu runner's toolchain.
+## Flash
+
+```bash
+cd firmware
+mkdir -p build && cd build && cmake .. && make -j
+# copy ism_camera.uf2 to RPI-RP2
+```
+
+VID/PID **0x1209 / 0x0011**.
+
+## Steve interface
+
+| Signal | Module pad | GPIO |
+|--------|------------|------|
+| CAM SDA/SCL | 2–3 | GP0–1 |
+| XCLK/PCLK/VSYNC/HREF | 4–7 | GP2–5 |
+| RST/PWDN | 8–9 | GP6–7 |
+| D0–D3 | 10–13 | GP8–11 |
+| BTN_SHUT/MODE | 19–20 | GP15–16 |
+| USB | 16–17 | DM/DP |
+
+## Related
+
+- [#7](https://github.com/squirelworks/international-squirrel-machines/issues/7)
