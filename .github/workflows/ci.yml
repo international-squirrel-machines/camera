@@ -1,0 +1,178 @@
+name: Camera CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LIBRARY_REF: 03ef1296e7b5082cb1ba091fed146666599f1cbb
+  BUILD_TOOLS_REF: c3c0c61636a2f96c0ee50e68ff98bfe933381b8f
+  KICAD_IMAGE: kicad/kicad@sha256:5716d82aa247abdbe512650eb4e8fce5a4031cbbef0a2c8df83208a69fef87b2
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: raspberrypi/pico-sdk
+          ref: a1438dff1d38bd9c65dbd693f0e5db4b9ae91779
+          path: .deps/pico-sdk
+          submodules: recursive
+          persist-credentials: false
+      - name: Install ARM toolchain
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib ninja-build
+          arm-none-eabi-gcc --version
+      - name: Build firmware
+        env:
+          PICO_SDK_PATH: ${{ github.workspace }}/.deps/pico-sdk
+        run: |
+          git rev-parse HEAD
+          cmake -S firmware -B build -G Ninja -DPICO_BOARD=pico
+          cmake --build build --target ism_camera
+          test -s build/ism_camera.uf2
+          sha256sum build/ism_camera.uf2
+          mkdir -p artifacts
+          cp build/ism_camera.uf2 artifacts/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: ism-camera-firmware
+          path: artifacts/*.uf2
+          if-no-files-found: error
+
+  board:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: international-squirrel-machines/ism-kicad-library
+          ref: ${{ env.LIBRARY_REF }}
+          path: .deps/library
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: international-squirrel-machines/ism-hardware-build-tools
+          ref: ${{ env.BUILD_TOOLS_REF }}
+          path: .deps/build-tools
+          persist-credentials: false
+      - name: Stage pinned shared checkouts
+        run: |
+          # Relative symlinks so the KiCad container bind-mount at /workspace still resolves.
+          git rev-parse HEAD
+          git -C .deps/library rev-parse HEAD | tee artifacts-rev-library.txt
+          git -C .deps/build-tools rev-parse HEAD | tee artifacts-rev-build-tools.txt
+          test "$(cat artifacts-rev-library.txt)" = "$LIBRARY_REF"
+          test "$(cat artifacts-rev-build-tools.txt)" = "$BUILD_TOOLS_REF"
+          ln -sfn .deps/library common
+          ln -sfn library .deps/common
+          device_gen="$(mktemp)"
+          cp scripts/build_camera.py "$device_gen"
+          rm -rf scripts
+          ln -sfn .deps/build-tools scripts
+          cp "$device_gen" scripts/build_camera.py
+          rm -f "$device_gen"
+          test -d common/kicad
+          test -f scripts/ism_hw/__init__.py
+          test -f scripts/build_camera.py
+          readlink common
+          readlink scripts
+          readlink .deps/common
+      - name: Regenerate board in pinned KiCad 8.0.9
+        run: |
+          mkdir -p artifacts
+          docker pull "$KICAD_IMAGE"
+          docker run --rm --network none --user 0:0 \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/workspace" \
+            --workdir /workspace --entrypoint /bin/bash "$KICAD_IMAGE" -ec '
+              kicad-cli version | grep -E "^8\.0\.9"
+              mkdir -p "$HOME/.config/kicad/8.0"
+              cp /usr/share/kicad/template/{sym-lib-table,fp-lib-table} "$HOME/.config/kicad/8.0/"
+              /usr/bin/python3 -B .deps/build-tools/prepare_kicad_symbols.py /usr/share/kicad/symbols
+              /usr/bin/python3 -B scripts/build_camera.py
+            '
+          test -s fab/ism-camera-cpl.csv
+          test -s fab/ism-camera-gerbers.zip
+          test -s fab/BOM.csv
+          test -s kicad/erc.rpt
+          test -s kicad/drc.rpt
+          python3 - <<'PY'
+          from pathlib import Path
+          for name in ("erc.rpt", "drc.rpt"):
+              text = Path("kicad") / name
+              errors = sum(1 for line in text.read_text().splitlines() if "; error" in line)
+              print(name, "errors", errors)
+              assert errors == 0, name
+          cpl = Path("fab/ism-camera-cpl.csv").read_text(encoding="utf-8").splitlines()
+          assert cpl, "empty CPL"
+          header = cpl[0]
+          # Accept either legacy Ref,/PosX or current Designator,/Mid X headers from kicad-cli.
+          assert ("Designator" in header or header.startswith("Ref,")), header
+          joined = "\n".join(cpl[1:])
+          for ref in ("U1", "J1", "J2", "U3"):
+              assert (f"{ref}," in joined) or (f'"{ref}"' in joined), ref
+          print("camera CPL header and key rows ok")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: ism-camera-board
+          path: |
+            fab/ism-camera-cpl.csv
+            fab/BOM.csv
+            fab/ism-camera-gerbers.zip
+            kicad/erc.rpt
+            kicad/drc.rpt
+          if-no-files-found: error
+
+  mechanical:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install OpenSCAD
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends openscad fonts-liberation
+          openscad --version
+      - name: Export shell
+        run: |
+          git rev-parse HEAD
+          bash shell/export.sh
+          for name in case_body lens_tube back_plate; do
+            for ext in stl step; do
+              test -s "shell/$name.$ext"
+            done
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: ism-camera-mechanical
+          path: |
+            shell/case_body.stl
+            shell/lens_tube.stl
+            shell/back_plate.stl
+            shell/case_body.step
+            shell/lens_tube.step
+            shell/back_plate.step
+          if-no-files-found: error
