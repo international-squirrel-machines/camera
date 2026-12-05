@@ -1,8 +1,9 @@
 /common
-/scripts
 /artifacts
 /.deps
 /build
 /*.uf2
 __pycache__/
 *.py[cod]
+# Device-owned scripts/build_camera.py is tracked; CI may replace scripts/ with a
+# build-tools symlink and overlay this generator (mouse/case pattern).
